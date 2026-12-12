@@ -1,0 +1,7 @@
+# Versions used together on Windows with Python 3.13.
+coding-tools-mcp==0.3.0
+mcp==1.26.0
+PyJWT==2.12.1
+PyYAML==6.0.3
+httpx==0.28.1
+psutil==7.1.2

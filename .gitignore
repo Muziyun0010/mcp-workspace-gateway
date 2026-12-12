@@ -1,0 +1,18 @@
+# Operator-specific settings and generated files; never distribute these.
+executor.local.json
+plugins.local.json
+user-launch-context.txt
+*.lnk
+*.reg
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.log
+*.sqlite3*
+oauth-state.json
+plugins.json
+/interaction-runtime/
+/code.md
+/executor.ico

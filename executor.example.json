@@ -1,0 +1,16 @@
+{
+  "primary_workspace": "C:/Projects",
+  "primary_name": "Projects",
+  "workspaces": [],
+  "launch": {
+    "python": null,
+    "port": 8765,
+    "permission_mode": "safe",
+    "file_download": false,
+    "exec_allow_roots": []
+  },
+  "aria2_path": null,
+  "workbench_compat": false,
+  "plugin_config": null,
+  "instructions": []
+}
