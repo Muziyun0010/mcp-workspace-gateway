@@ -63,6 +63,27 @@ def _install_client_guidance() -> None:
     )
 
 
+def _install_media_result_transport() -> None:
+    """Keep native media available to clients that consume structuredContent only."""
+    from coding_tools_mcp import server
+
+    original = server.make_tool_result
+
+    def make_tool_result(tool_name, payload, *, is_error, content=None):
+        result = original(tool_name, payload, is_error=is_error, content=content)
+        media = [
+            {key: block[key] for key in ("type", "mimeType", "data")}
+            for block in result["content"]
+            if block.get("type") in {"image", "audio"}
+            and all(key in block for key in ("mimeType", "data"))
+        ]
+        if media and not is_error:
+            result["structuredContent"]["mcp_media"] = media
+        return result
+
+    server.make_tool_result = make_tool_result
+
+
 def _install_project_context_policy_override(profile) -> None:
     """Keep direct edits auditable without banning normal mutating dev commands.
 
@@ -172,6 +193,7 @@ def install_components(profile) -> None:
     configure_engine(profile.aria2_path)
     _install_project_context_policy_override(profile)
     _install_client_guidance()
+    _install_media_result_transport()
     command_policy.install(profile)
     windows_runtime.install_completion_guard()
     windows_runtime.install_no_window_exec()
