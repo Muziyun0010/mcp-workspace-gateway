@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 @asynccontextmanager
-async def open_session(settings, *, startup_timeout=20, call_timeout=120):
+async def open_session(settings, *, startup_timeout=20, call_timeout=120, errlog=None):
     from mcp import ClientSession, StdioServerParameters
     from mcp.types import ListRootsResult, Root
 
@@ -29,7 +29,7 @@ async def open_session(settings, *, startup_timeout=20, call_timeout=120):
             transport = stdio_client(StdioServerParameters(
                 command=settings["command"], args=settings.get("args", []),
                 cwd=settings.get("cwd"), env=env,
-            ))
+            ), **({"errlog": errlog} if errlog is not None else {}))
         elif settings["type"] == "streamable-http":
             import httpx
             from mcp.client.streamable_http import streamable_http_client
@@ -45,7 +45,7 @@ async def open_session(settings, *, startup_timeout=20, call_timeout=120):
         async with ClientSession(
             streams[0], streams[1],
             read_timeout_seconds=timedelta(seconds=call_timeout),
-            list_roots_callback=list_roots if roots else None,
+            list_roots_callback=list_roots,
         ) as session:
             await asyncio.wait_for(session.initialize(), timeout=startup_timeout)
             yield session

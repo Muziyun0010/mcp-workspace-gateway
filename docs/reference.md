@@ -14,14 +14,15 @@ Plugin calls and skill discovery require a trusted, network-enabled connection. 
 `plugin_list` returns enabled plugins and the Agent Skills found in configured directories. Call it again with a plugin name to get that server’s allowed tool schemas.
 `plugin_call` accepts the plugin name, native tool name and arguments.
 The gateway reuses one session per plugin/runtime. Optional `exclusive: true`
-requires a stable task `owner` for tool discovery and calls. Other owners cannot
-take over or release the occupied session. Use `plugin_session` with
+requires a stable task `owner` for tool calls. Discovery does not claim ownership.
+The first tool call claims the session; other owners cannot take over or release it. Use `plugin_session` with
 `action: "status"` or `"close"` to inspect or release it. This coordinates tasks within the same authenticated connection.
 
 Optional `workspaceRoots` lists existing read-write workspace names from the
-executor profile. Only those directories are resolved and passed through
-standard MCP roots. Read-only and discovery-only routes stay excluded. Plugins
-must enforce their own file restrictions. MCP roots do not provide an OS sandbox.
+executor profile. Only those configured paths are passed through standard MCP
+roots, including an empty list if none are granted. Unavailable directories do
+not block a session; plugins must validate the paths they use. Read-only and
+discovery-only routes stay excluded. MCP roots do not provide an OS sandbox.
 
 For clients with cached tool catalogs, `exec_command` in workdir `.` accepts
 the reserved command `mcp-plugin {"action":"list"}`. Actions `call`, `status`,
@@ -60,8 +61,11 @@ Manifest paths are relative to the local registry, and may be absolute.
 Both wrapped `mcpServers` and flat server maps are supported. The chosen
 server's relative paths use the manifest directory, or the explicitly set
 `pluginRoot`. That directory supplies `${PLUGIN_ROOT}` and
-`${CLAUDE_PLUGIN_ROOT}`. To use `${PLUGIN_DATA}`, set `pluginData`.
-Unknown variables fail rather than inheriting arbitrary host secrets.
+`${CLAUDE_PLUGIN_ROOT}`. `${PLUGIN_DATA}` defaults to `plugin_data/<registration-name>`
+next to the registry, and can be overridden with `pluginData`. The directory is
+created when a selected manifest uses it and the service is prepared. Other
+variables must be supplied explicitly in the registration's `variables` object;
+unknown variables fail with their name rather than inheriting host secrets.
 
 At runtime, only the selected plugin’s worker opens its manifest. The ordinary transport
 checks and local allowlist still apply. A changed source manifest is read when

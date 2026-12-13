@@ -14,5 +14,6 @@ __pycache__/
 oauth-state.json
 plugins.json
 /interaction-runtime/
+/plugin_data/
 /code.md
 /executor.ico

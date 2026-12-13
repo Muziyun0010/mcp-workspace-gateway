@@ -14,7 +14,8 @@ import hashlib
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W, QtNetwork as N
 
 from executor_config import CONFIG_ENV, DEFAULT_CONFIG, absolute_path, parse_config
-from mcp_plugin_host import CONFIG_ENV as PLUGIN_ENV, config_path, parse_plugin, parse_registry, prepare_settings, read_manifest
+from mcp_plugin_host import (CONFIG_ENV as PLUGIN_ENV, config_path, default_plugin_data, manifest_settings,
+                             parse_plugin, parse_registry, prepare_settings, read_manifest)
 from mcp_session import open_session, list_all_tools
 from windows_runtime import executor_processes, executor_listening, restart_executor
 
@@ -471,14 +472,18 @@ class CatalogProbe(C.QThread):
         self.error = ""
 
     def run(self):
-        async def discover():
-            async with open_session(prepare_settings(self.plugin), startup_timeout=20, call_timeout=30) as session:
-                return await list_all_tools(session)
-        try:
-            catalog = asyncio.run(asyncio.wait_for(discover(), 35))
-            self.value = [(t.name, t.description or "") for t in catalog.tools]
-        except Exception as exc:
-            self.error = str(exc) or type(exc).__name__
+        with tempfile.TemporaryFile() as errlog:
+            async def discover():
+                async with open_session(prepare_settings(self.plugin), startup_timeout=20, call_timeout=30, errlog=errlog) as session:
+                    return await list_all_tools(session)
+            try:
+                catalog = asyncio.run(asyncio.wait_for(discover(), 35))
+                self.value = [(t.name, t.description or "") for t in catalog.tools]
+            except Exception as exc:
+                end = errlog.seek(0, os.SEEK_END)
+                errlog.seek(max(0, end - 1800))
+                details = errlog.read().decode("utf-8", errors="replace").strip()
+                self.error = (str(exc) or type(exc).__name__) + ("\n" + details if details else "")
 
 
 class PluginDialog(W.QDialog):
@@ -495,6 +500,10 @@ class PluginDialog(W.QDialog):
         self.description = W.QLineEdit(raw.get("description", ""))
         self.guide = W.QLineEdit(raw.get("guide", ""))
         container, self.data_dir = path_field(self, raw.get("pluginData", ""))
+        def show_default_data():
+            self.data_dir.setPlaceholderText(str(default_plugin_data(docs.registry_path.parent, self.name.text().strip())))
+        self.name.textChanged.connect(show_default_data)
+        show_default_data()
         self.source = display_path("")
         self.show_source()
         self.enabled = W.QCheckBox("启用插件")
@@ -518,6 +527,7 @@ class PluginDialog(W.QDialog):
         self.tools = checks([(n, "") for n in allowed], allowed)
         self.roots = checks([(n, str(p)) for n, p in docs.writable().items()], raw.get("workspaceRoots", []))
         self.notice = label("读取原生工具目录可能启动已安装的服务，不会调用业务工具。")
+        self.notice.setTextFormat(C.Qt.PlainText)
         grants = W.QGridLayout()
         grants.setHorizontalSpacing(20)
         grants.setVerticalSpacing(8)
@@ -604,7 +614,7 @@ class PluginDialog(W.QDialog):
             self.probe_button.setEnabled(True)
             self.buttons.setEnabled(True)
             if self.worker.error:
-                self.notice.setText("读取失败：" + self.worker.error[:350])
+                self.notice.setText("读取失败：" + self.worker.error[-1800:])
                 return
             self.tools.clear()
             for name, description in self.worker.value:
@@ -630,7 +640,9 @@ class PluginDialog(W.QDialog):
                 raise ValueError("插件名称已存在")
             if self.enabled.isChecked() and not allowed:
                 raise ValueError("请至少选择一个实际工具")
-            parse_plugin(name, raw, allowed or ["catalog-probe"], self.docs.registry_path.parent, self.docs.writable())
+            plugin = parse_plugin(name, raw, allowed or ["catalog-probe"], self.docs.registry_path.parent, self.docs.writable())
+            if self.enabled.isChecked() and plugin.settings["type"] == "manifest":
+                manifest_settings(plugin)
         except Exception as exc:
             W.QMessageBox.warning(self, "无效插件配置", str(exc))
             return

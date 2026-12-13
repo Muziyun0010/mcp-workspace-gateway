@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,8 +29,8 @@ class Plugin:
     name: str
     settings: dict
     allowed: frozenset[str]
-    description: str = ""
-    guide: str = ""
+    description: str = field(default="", compare=False)
+    guide: str = field(default="", compare=False)
     roots: tuple = ()
     exclusive: bool = False
 
@@ -59,8 +59,13 @@ def _check_entrypoint(command):
         raise PluginError("Use an installed MCP server entrypoint, not a package launcher or shell")
 
 
+def default_plugin_data(directory, name):
+    return Path(os.path.abspath(directory / "plugin_data" / name))
+
+
 def parse_plugin(name, raw, allowed, directory, workspace_roots=None):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name) or not isinstance(raw, dict):
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name) or name.endswith(".")
+            or Path(name).is_reserved() or not isinstance(raw, dict)):
         raise PluginError("Invalid plugin definition")
     if not _strings(allowed) or not allowed or any(not tool or tool == "*" for tool in allowed):
         raise PluginError("An explicit local tool allowlist is required")
@@ -80,13 +85,17 @@ def parse_plugin(name, raw, allowed, directory, workspace_roots=None):
         if not all(isinstance(value, str) and value for value in (manifest, server)):
             raise PluginError("A manifest path and server name are required")
         path = Path(os.path.abspath(directory / manifest))
-        variables = {}
+        variables = raw.get("variables", {})
+        if not _string_map(variables) or {"PLUGIN_ROOT", "PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT"} & variables.keys():
+            raise PluginError("Invalid manifest variables; use pluginRoot and pluginData for reserved paths")
+        variables = dict(variables)
         for field, variable in (("pluginRoot", "PLUGIN_ROOT"), ("pluginData", "PLUGIN_DATA")):
             if field in raw:
                 if not isinstance(raw[field], str) or not raw[field]:
                     raise PluginError("Invalid plugin directory")
                 variables[variable] = os.path.abspath(directory / raw[field])
         variables.setdefault("PLUGIN_ROOT", str(path.parent))
+        variables.setdefault("PLUGIN_DATA", str(default_plugin_data(directory, name)))
         variables["CLAUDE_PLUGIN_ROOT"] = variables["PLUGIN_ROOT"]
         settings = {"type": "manifest", "path": str(path), "server": server, "variables": variables}
         return Plugin(name, settings, frozenset(allowed), description, guide, roots, exclusive)
@@ -143,11 +152,14 @@ def manifest_settings(plugin):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise PluginError("Cannot read the configured MCP server from its local manifest") from None
 
+    used = set()
+
     def expand(value):
         if isinstance(value, str):
             def substitute(match):
                 if match[1] not in reference["variables"]:
-                    raise PluginError("Unconfigured plugin manifest variable")
+                    raise PluginError(f"Unconfigured plugin manifest variable: {match[1]}")
+                used.add(match[1])
                 return reference["variables"][match[1]]
             return re.sub(r"\$\{([^}]+)\}", substitute, value)
         if isinstance(value, list):
@@ -158,20 +170,19 @@ def manifest_settings(plugin):
 
     # Use exactly the same transport validation and launch restrictions as a
     # directly configured server. Package hooks and other manifest fields are ignored.
-    return parse_plugin(plugin.name, expand(raw), list(plugin.allowed),
-                        Path(reference["variables"]["PLUGIN_ROOT"])).settings
+    settings = parse_plugin(plugin.name, expand(raw), list(plugin.allowed),
+                            Path(reference["variables"]["PLUGIN_ROOT"])).settings
+    if "PLUGIN_DATA" in used:
+        settings["data_dir"] = reference["variables"]["PLUGIN_DATA"]
+    return settings
 
 
 def prepare_settings(plugin):
     """Only the selected plugin's worker touches its executable and directory."""
     settings = manifest_settings(plugin) if plugin.settings["type"] == "manifest" else dict(plugin.settings)
-    roots = []
-    for name, value in plugin.roots:
-        path = Path(value).resolve(strict=True)
-        if not path.is_dir():
-            raise PluginError("Configured plugin workspace root is unavailable")
-        roots.append((name, str(path)))
-    settings["roots"] = roots
+    # Roots describe grants, not current disk availability. The server checks
+    # the selected path when used; unrelated mapped drives cannot block startup.
+    settings["roots"] = plugin.roots
     if settings["type"] == "stdio":
         executable = shutil.which(settings["command"])
         if not executable or not Path(executable).is_file():
@@ -180,6 +191,11 @@ def prepare_settings(plugin):
         if not Path(settings["cwd"]).is_dir():
             raise PluginError("Configured MCP working directory is unavailable")
         settings["command"] = executable
+    if data_dir := settings.pop("data_dir", None):
+        try:
+            Path(data_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PluginError(f"Cannot prepare plugin data directory: {data_dir}") from exc
     return settings
 
 
@@ -316,6 +332,10 @@ class Session:
         if not self.ready.wait(START_TIMEOUT):
             self.close()
             raise PluginError("Plugin startup timed out")
+        from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+        from mcp.shared.exceptions import McpError
+        from mcp.types import CONNECTION_CLOSED
+
         with self.lock:
             if self.finished.is_set() or self.stopping.is_set() or self.client is None:
                 raise PluginError(self.failure or "Plugin session is unavailable")
@@ -329,11 +349,16 @@ class Session:
                 return future.result(timeout=CALL_TIMEOUT)
             except FutureTimeout:
                 future.cancel()
-                self.close()
                 raise PluginError("Plugin request timed out; check its result before repeating a write") from None
-            except Exception:
+            except McpError as exc:
+                if exc.error.code == CONNECTION_CLOSED:
+                    self.close()
+                raise PluginError(f"Plugin RPC error ({exc.error.code}); check its result before repeating a write") from None
+            except (BrokenResourceError, ClosedResourceError, EndOfStream):
                 self.close()
-                raise PluginError("Plugin request failed; check its result before repeating a write") from None
+                raise PluginError("Plugin transport closed; check its result before repeating a write") from None
+            except Exception as exc:
+                raise PluginError(f"Plugin request failed ({type(exc).__name__}); check its result before repeating a write") from None
 
     def close(self, *, wait=True):
         self.stopping.set()
@@ -375,17 +400,19 @@ class PluginHost:
             if name not in plugins:
                 raise PluginError(errors.get(name, "Plugin is not locally enabled"))
             plugin = plugins[name]
-            if plugin.exclusive and not owner:
+            if tool is not None and plugin.exclusive and not owner:
                 raise PluginError("This plugin requires a stable task owner; reuse it for every call")
             if tool is not None and tool not in plugin.allowed:
                 raise PluginError("Tool is not on this plugin's local allowlist")
             session = self.sessions.get(name)
             if session is None:
-                session = self.sessions[name] = Session(plugin, owner)
+                session = self.sessions[name] = Session(plugin, owner if tool is not None else None)
             elif session.stopping.is_set():
                 raise PluginError("Previous plugin session is still closing")
-            elif session.plugin.exclusive and session.owner != owner:
-                raise PluginError("Plugin session is occupied by another task; do not replace or close it")
+            elif tool is not None and plugin.exclusive:
+                if session.owner is not None and session.owner != owner:
+                    raise PluginError("Plugin session is occupied by another task; do not replace or close it")
+                session.owner = owner
         result = session.request(tool, arguments)
         if tool is None:
             return [item.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -399,7 +426,7 @@ class PluginHost:
             if session is None:
                 return {"active": False}
             if close:
-                if session.plugin.exclusive and session.owner != owner:
+                if session.plugin.exclusive and session.owner is not None and session.owner != owner:
                     raise PluginError("Only the task holding this session may release it")
                 session.close(wait=False)
             return {"active": not session.finished.is_set(),
@@ -509,7 +536,7 @@ def install(path=None, workspace_roots=None):
             destructive=True, open_world=True,
             content_builder=lambda payload: payload.pop("_plugin_content", [])), plugin_call),
         "plugin_session": (server.ToolSpec(title="Manage a local MCP session",
-            description="Inspect or release a persistent plugin session. Exclusive sessions require the same task owner.",
+            description="Inspect or release a persistent plugin session. The first actual tool call claims an exclusive session; later calls require the same owner.",
             destructive=True, open_world=False), plugin_session),
     }, schemas, close=close_host)
 
